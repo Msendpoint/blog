@@ -32,6 +32,22 @@ if ($tenantId -and $clientId -and $clientSecret) {
 
 $results = @()
 
+# Materialize main script(s) if subsequent usage-example blocks invoke .\ScriptName.ps1
+$mainBlock = $payload.blocks | Where-Object { $_.code -match '(?im)\bParam\s*\(' } | Select-Object -First 1
+if ($mainBlock) {
+    $sanitizedMain = $mainBlock.code -replace '(?im)^\s*Connect-MgGraph\b.*$', 'if (-not (Get-MgContext)) { throw "Graph context not initialized in Lab Runner" }'
+    foreach ($b in $payload.blocks) {
+        $refs = [regex]::Matches($b.code, '\.\\([A-Za-z0-9_\-]+\.ps1)')
+        foreach ($ref in $refs) {
+            $scriptName = $ref.Groups[1].Value
+            if (-not (Test-Path $scriptName)) {
+                Set-Content -Path $scriptName -Value $sanitizedMain -Encoding UTF8
+                Write-Host "[LabRunner] Materialized .\$scriptName for usage-example testing."
+            }
+        }
+    }
+}
+
 foreach ($blk in $payload.blocks) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $exitCode = 0
@@ -59,8 +75,14 @@ foreach ($blk in $payload.blocks) {
                 $sanitizedCode = $blk.code -replace '(?im)^\s*Connect-MgGraph\b.*$', 'if (-not (Get-MgContext)) { throw "Graph context not initialized in Lab Runner" }'
                 Set-Content -Path $tmpScript -Value ($prefix + $sanitizedCode) -Encoding UTF8
 
-                $outLines = & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $tmpScript 2>&1
-                $exitCode = if ($LASTEXITCODE -ne $null) { [int]$LASTEXITCODE } else { 0 }
+                # Run in-process so Connect-MgGraph / Get-MgContext is inherited by the script block
+                $global:LASTEXITCODE = 0
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                $outLines = & $tmpScript *>&1
+                $ErrorActionPreference = $prevEap
+                $exitCode = if ($global:LASTEXITCODE -ne $null) { [int]$global:LASTEXITCODE } else { 0 }
+
                 $stdout = ($outLines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | Out-String).Trim()
                 $errRecs = ($outLines | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | Out-String).Trim()
                 if ($errRecs) {
@@ -84,6 +106,8 @@ foreach ($blk in $payload.blocks) {
         duration  = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
     }
 }
+
+$global:LASTEXITCODE = 0
 
 # Compute HMAC signature: job_id|iteration
 $secretKey = if ($env:LAB_API_SECRET) { $env:LAB_API_SECRET } else { 'msendpoint-lab-fallback' }
