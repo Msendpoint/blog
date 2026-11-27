@@ -87,7 +87,7 @@ foreach ($blk in $payload.blocks) {
 
 # Compute HMAC signature: job_id|iteration
 $secretKey = if ($env:LAB_API_SECRET) { $env:LAB_API_SECRET } else { 'msendpoint-lab-fallback' }
-$hmac = New-Object System.Security.Cryptography.HMACSHA256([System.Text.Encoding]::UTF8.GetBytes($secretKey))
+$hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($secretKey))
 $sigBytes = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$JobId|$Iteration"))
 $sigHex = ([System.BitConverter]::ToString($sigBytes) -replace '-', '').ToLowerInvariant()
 
