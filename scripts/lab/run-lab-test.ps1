@@ -1,0 +1,103 @@
+param(
+    [Parameter(Mandatory)][string]$JobId,
+    [Parameter(Mandatory)][int]$Iteration,
+    [Parameter(Mandatory)][string]$PayloadB64,
+    [Parameter(Mandatory)][string]$CallbackUrl
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Decode payload
+$payloadJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($PayloadB64))
+$payload = $payloadJson | ConvertFrom-Json
+
+# Connect to Microsoft Graph (App-Only) if credentials are provided
+$graphConnected = $false
+$tenantId     = $env:AZURE_TENANT_ID
+$clientId     = $env:AZURE_CLIENT_ID
+$clientSecret = $env:AZURE_CLIENT_SECRET
+
+if ($tenantId -and $clientId -and $clientSecret) {
+    try {
+        Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+        $secSecret = ConvertTo-SecureString $clientSecret -AsPlainText -Force
+        $cred = New-Object System.Management.Automation.PSCredential($clientId, $secSecret)
+        Connect-MgGraph -TenantId $tenantId -ClientSecretCredential $cred -NoWelcome -ErrorAction Stop | Out-Null
+        $graphConnected = $true
+        Write-Host "[LabRunner] Connected to M365 Lab Tenant via App-Only Graph auth."
+    } catch {
+        Write-Warning "[LabRunner] Graph connection failed: $($_.Exception.Message)"
+    }
+}
+
+$results = @()
+
+foreach ($blk in $payload.blocks) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $exitCode = 0
+    $stdout = ''
+    $stderr = ''
+
+    try {
+        if ($blk.runner_os -eq 'windows' -and $IsLinux) {
+            $stdout = "[SKIPPED] Endpoint-specific Windows script (Registry/WMI/IME) skipped on Linux Graph runner."
+            $exitCode = 0
+        } else {
+            # Syntax check first using PS Parser
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseInput($blk.code, [ref]$null, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+                $exitCode = 1
+                $stderr = ($parseErrors | ForEach-Object { "Line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "`n"
+            } else {
+                $tmpScript = Join-Path ([System.IO.Path]::GetTempPath()) "lab_blk_$($blk.index).ps1"
+                $prefix = ""
+                if ($blk.safe_mode -eq 'whatif') {
+                    $prefix += "`$WhatIfPreference = `$true`n"
+                }
+                # Neutralize interactive Connect-MgGraph calls when already authenticated in lab
+                $sanitizedCode = $blk.code -replace '(?im)^\s*Connect-MgGraph\b.*$', 'if (-not (Get-MgContext)) { throw "Graph context not initialized in Lab Runner" }'
+                Set-Content -Path $tmpScript -Value ($prefix + $sanitizedCode) -Encoding UTF8
+
+                $outLines = & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $tmpScript 2>&1
+                $exitCode = if ($LASTEXITCODE -ne $null) { [int]$LASTEXITCODE } else { 0 }
+                $stdout = ($outLines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | Out-String).Trim()
+                $errRecs = ($outLines | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | Out-String).Trim()
+                if ($errRecs) {
+                    $stderr = $errRecs
+                    if ($exitCode -eq 0) { $exitCode = 1 }
+                }
+                Remove-Item -Path $tmpScript -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        $exitCode = 1
+        $stderr = $_.Exception.Message
+    }
+
+    $sw.Stop()
+    $results += [PSCustomObject]@{
+        index     = [int]$blk.index
+        exit_code = [int]$exitCode
+        stdout    = $stdout
+        stderr    = $stderr
+        duration  = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+    }
+}
+
+# Compute HMAC signature: job_id|iteration
+$secretKey = if ($env:LAB_API_SECRET) { $env:LAB_API_SECRET } else { 'msendpoint-lab-fallback' }
+$hmac = New-Object System.Security.Cryptography.HMACSHA256([System.Text.Encoding]::UTF8.GetBytes($secretKey))
+$sigBytes = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$JobId|$Iteration"))
+$sigHex = ([System.BitConverter]::ToString($sigBytes) -replace '-', '').ToLowerInvariant()
+
+$callbackBody = @{
+    job_id    = $JobId
+    iteration = $Iteration
+    sig       = $sigHex
+    results   = $results
+} | ConvertTo-Json -Depth 6
+
+Write-Host "[LabRunner] Posting results to $CallbackUrl (blocks=$($results.Count))"
+$resp = Invoke-RestMethod -Method Post -Uri $CallbackUrl -ContentType 'application/json' -Headers @{ 'X-Lab-Signature' = $sigHex } -Body $callbackBody
+Write-Host "[LabRunner] Callback response: $($resp | ConvertTo-Json -Compress)"
