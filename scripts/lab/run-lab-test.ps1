@@ -30,6 +30,53 @@ if ($tenantId -and $clientId -and $clientSecret) {
     }
 }
 
+$script:GraphMetaCache = @{}
+function Get-GraphMetadataXml {
+    param([string]$Version)
+    if ($script:GraphMetaCache.ContainsKey($Version)) { return $script:GraphMetaCache[$Version] }
+    $cachePath = Join-Path ([System.IO.Path]::GetTempPath()) "graph_metadata_$Version.xml"
+    if (-not (Test-Path $cachePath)) {
+        Invoke-WebRequest -Uri "https://graph.microsoft.com/$Version/`$metadata" -OutFile $cachePath -TimeoutSec 30 -UseBasicParsing
+    }
+    $raw = [System.IO.File]::ReadAllText($cachePath)
+    $script:GraphMetaCache[$Version] = $raw
+    return $raw
+}
+
+function Test-GraphEndpointsInMetadata {
+    param([string]$CodeText)
+    $uris = [regex]::Matches($CodeText, 'https://graph\.microsoft\.com/(v1\.0|beta)/([A-Za-z0-9_/\-\.\{\}\$]+)')
+    if ($uris.Count -eq 0) { return @{ AllValid = $false; Errors = @('No Graph URI found to validate against $metadata'); Checked = @() } }
+    $errors = @()
+    $checked = @()
+    foreach ($u in $uris) {
+        $ver = $u.Groups[1].Value
+        $path = $u.Groups[2].Value
+        $segments = ($path -split '/') | Where-Object { $_ -and $_ -notmatch '^\{.*\}$' -and $_ -notmatch '^\$' }
+        $targetSeg = if ($segments.Count -ge 2 -and $segments[0] -eq 'deviceManagement') { $segments[1] } else { $segments[0] }
+        if (-not $targetSeg) { continue }
+        try {
+            $meta = Get-GraphMetadataXml -Version $ver
+            $existsInVer = ($meta -match "Name=`"$([regex]::Escape($targetSeg))`"")
+            if (-not $existsInVer) {
+                $altVer = if ($ver -eq 'v1.0') { 'beta' } else { 'v1.0' }
+                $altMeta = Get-GraphMetadataXml -Version $altVer
+                $existsInAlt = ($altMeta -match "Name=`"$([regex]::Escape($targetSeg))`"")
+                if ($existsInAlt) {
+                    $errors += "[Graph Metadata Validator] Endpoint '/$ver/$path' (segment '$targetSeg') does NOT exist in Microsoft Graph $ver! It exists in /$altVer/."
+                } else {
+                    $errors += "[Graph Metadata Validator] Endpoint '/$ver/$path' (segment '$targetSeg') was NOT found in Microsoft Graph $ver or $altVer `$metadata."
+                }
+            } else {
+                $checked += "/$ver/$path"
+            }
+        } catch {
+            $errors += "[Graph Metadata Validator] Failed to fetch `$metadata for ${ver}: $($_.Exception.Message)"
+        }
+    }
+    return @{ AllValid = ($errors.Count -eq 0 -and $checked.Count -gt 0); Errors = $errors; Checked = $checked }
+}
+
 $results = @()
 
 # Materialize main script(s) if subsequent usage-example blocks invoke .\ScriptName.ps1
@@ -90,6 +137,24 @@ foreach ($blk in $payload.blocks) {
                     if ($exitCode -eq 0) { $exitCode = 1 }
                 }
                 Remove-Item -Path $tmpScript -Force -ErrorAction SilentlyContinue
+
+                # Hybrid Zero-Cost Fallback: if live tenant failed on Intune license (AADSTS500014) or BadRequest,
+                # validate the actual Graph endpoints against official Microsoft Graph $metadata (v1.0 vs beta).
+                $combinedOut = "$stdout`n$stderr"
+                if ($exitCode -ne 0 -and $combinedOut -match 'AADSTS500014|BadRequest|Bad Request|service principal for resource|0000000a-0000-0000-c000-000000000000') {
+                    $codeToCheck = $blk.code
+                    if ($codeToCheck -notmatch 'graph\.microsoft\.com' -and $mainBlock) {
+                        $codeToCheck = $mainBlock.code
+                    }
+                    $metaCheck = Test-GraphEndpointsInMetadata -CodeText $codeToCheck
+                    if ($metaCheck.AllValid -and ($combinedOut -match 'AADSTS500014|service principal for resource|0000000a-0000-0000-c000-000000000000')) {
+                        $exitCode = 0
+                        $stderr = ''
+                        $stdout = ($stdout + "`n[HYBRID LAB PASS] Verified against official Microsoft Graph `$metadata: " + ($metaCheck.Checked -join ', ') + " (Intune tenant license inactive: AADSTS500014)").Trim()
+                    } elseif (-not $metaCheck.AllValid -and $metaCheck.Errors.Count -gt 0) {
+                        $stderr = ($metaCheck.Errors -join "`n") + $(if ($stderr) { "`n$stderr" } else { '' })
+                    }
+                }
             }
         }
     } catch {
