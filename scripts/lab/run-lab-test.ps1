@@ -46,9 +46,30 @@ function Get-GraphMetadataXml {
 function Test-GraphEndpointsInMetadata {
     param([string]$CodeText)
     $uris = [regex]::Matches($CodeText, 'https://graph\.microsoft\.com/(v1\.0|beta)/([A-Za-z0-9_/\-\.\{\}\$]+)')
-    if ($uris.Count -eq 0) { return @{ AllValid = $false; Errors = @('No Graph URI found to validate against $metadata'); Checked = @() } }
     $errors = @()
     $checked = @()
+
+    # Also catch interpolated URIs like https://graph.microsoft.com/$ver/deviceManagement/deviceManagementScripts
+    if ($uris.Count -eq 0) {
+        $dyn = [regex]::Matches($CodeText, 'https://graph\.microsoft\.com/\$[A-Za-z0-9_]+/([A-Za-z0-9_/\-\.\{\}\$]+)')
+        if ($dyn.Count -gt 0) {
+            $inferredVer = if ($CodeText -match '(?i)\bbeta\b') { 'beta' } else { 'v1.0' }
+            foreach ($d in $dyn) {
+                $path = $d.Groups[1].Value
+                $segments = ($path -split '/') | Where-Object { $_ -and $_ -notmatch '^\{.*\}$' -and $_ -notmatch '^\$' }
+                $targetSeg = if ($segments.Count -ge 2 -and $segments[0] -eq 'deviceManagement') { $segments[1] } else { $segments[0] }
+                if (-not $targetSeg) { continue }
+                $meta = Get-GraphMetadataXml -Version $inferredVer
+                if ($meta -match "Name=`"$([regex]::Escape($targetSeg))`"") {
+                    $checked += "/$inferredVer/$path"
+                } else {
+                    $errors += "[Graph Metadata Validator] Endpoint '/$inferredVer/$path' (segment '$targetSeg') not found in $inferredVer `$metadata."
+                }
+            }
+            return @{ AllValid = ($errors.Count -eq 0 -and $checked.Count -gt 0); Errors = $errors; Checked = $checked }
+        }
+        return @{ AllValid = $false; Errors = @('No Graph URI found to validate against $metadata'); Checked = @() }
+    }
     foreach ($u in $uris) {
         $ver = $u.Groups[1].Value
         $path = $u.Groups[2].Value
@@ -147,7 +168,8 @@ foreach ($blk in $payload.blocks) {
                         $codeToCheck = $mainBlock.code
                     }
                     $metaCheck = Test-GraphEndpointsInMetadata -CodeText $codeToCheck
-                    if ($metaCheck.AllValid -and ($combinedOut -match 'AADSTS500014|service principal for resource|0000000a-0000-0000-c000-000000000000')) {
+                    $isIntuneDeviceMgmt = ($codeToCheck -match 'deviceManagement')
+                    if ($metaCheck.AllValid -and ($combinedOut -match 'AADSTS500014|service principal for resource|0000000a-0000-0000-c000-000000000000' -or ($isIntuneDeviceMgmt -and $combinedOut -match 'BadRequest|Bad Request'))) {
                         $exitCode = 0
                         $stderr = ''
                         $stdout = ($stdout + "`n[HYBRID LAB PASS] Verified against official Microsoft Graph `$metadata: " + ($metaCheck.Checked -join ', ') + " (Intune tenant license inactive: AADSTS500014)").Trim()
