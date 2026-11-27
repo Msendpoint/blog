@@ -1,0 +1,64 @@
+name: Live M365 Lab Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Lab Job ID'
+        required: true
+        type: string
+      iteration:
+        description: 'Healing iteration'
+        required: true
+        default: '1'
+        type: string
+      payload_b64:
+        description: 'Base64-encoded JSON payload of PowerShell blocks'
+        required: true
+        type: string
+      callback_url:
+        description: 'Hostinger callback URL'
+        required: true
+        type: string
+      sig:
+        description: 'HMAC-SHA256 signature'
+        required: true
+        type: string
+
+jobs:
+  run-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Microsoft.Graph PowerShell modules
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/powershell/Modules
+          key: pwsh-mg-graph-v2-linux
+
+      - name: Install Microsoft.Graph modules if not cached
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
+            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+            Install-Module Microsoft.Graph.Authentication -Scope CurrentUser -Force -AllowClobber
+            Install-Module Microsoft.Graph.DeviceManagement -Scope CurrentUser -Force -AllowClobber
+            Install-Module Microsoft.Graph.Groups -Scope CurrentUser -Force -AllowClobber
+          }
+
+      - name: Execute Article PowerShell Blocks in M365 Lab
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          LAB_API_SECRET: ${{ secrets.LAB_API_SECRET }}
+        run: |
+          ./scripts/lab/run-lab-test.ps1 `
+            -JobId "${{ inputs.job_id }}" `
+            -Iteration ([int]"${{ inputs.iteration }}") `
+            -PayloadB64 "${{ inputs.payload_b64 }}" `
+            -CallbackUrl "${{ inputs.callback_url }}"
